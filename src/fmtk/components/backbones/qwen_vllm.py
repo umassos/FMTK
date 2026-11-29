@@ -109,6 +109,10 @@ class QwenVLLMModel(BaseModel):
                 if 'max_cpu_loras' in model_config:
                     self._async_engine_args['max_cpu_loras'] = int(model_config['max_cpu_loras'])
 
+            # Further EngineArgs fields, passed through as given (serving's
+            # device/server.py: worker_extension_cls on V1, enable_prefix_caching).
+            self._async_engine_args.update(model_config.get('engine_extra') or {})
+
             # engine="step" builds a plain LLMEngine from the SAME arguments;
             # the caller drives it with add_request()/step() (serving's
             # device/llm_loop.py), so it owns admission and sees every step.
