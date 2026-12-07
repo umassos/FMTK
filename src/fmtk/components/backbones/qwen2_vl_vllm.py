@@ -135,6 +135,9 @@ class Qwen2VLVLLMModel(BaseModel):
         )
         if 'max_model_len' in model_config:
             engine_kwargs['max_model_len'] = model_config['max_model_len']
+        # Engine cap on concurrent sequences, as qwen_vllm.QwenVLLMModel.
+        if 'max_num_seqs' in model_config:
+            engine_kwargs['max_num_seqs'] = int(model_config['max_num_seqs'])
 
         # Multi-LoRA: per-request routing happens in async_forward via
         # LoRARequest; nothing is merged into the base weights.
@@ -145,7 +148,27 @@ class Qwen2VLVLLMModel(BaseModel):
             if 'max_cpu_loras' in model_config:
                 engine_kwargs['max_cpu_loras'] = int(model_config['max_cpu_loras'])
 
-        if async_only:
+        # Further EngineArgs fields, passed through as given (serving's
+        # device/server.py: worker_extension_cls on V1, enable_prefix_caching).
+        engine_kwargs.update(model_config.get('engine_extra') or {})
+
+        # The tokenizer the engine uses (inside the processor), and where it is
+        # cached: serving's step driver tokenizes prompts itself, and its task
+        # processes load the same processor from the same place.
+        self.tokenizer = self.processor.tokenizer
+        self.cache_dir = _MODEL_CACHE
+
+        # engine="step" builds a plain LLMEngine from the SAME arguments; the
+        # caller drives it with add_request()/step() (serving's
+        # device/llm_loop.py), as qwen_vllm.QwenVLLMModel does.
+        self.engine_kind = model_config.get('engine', 'async')
+        self._engine = None
+        if async_only and self.engine_kind == 'step':
+            from vllm import EngineArgs, LLMEngine
+            self._engine = LLMEngine.from_engine_args(EngineArgs(**engine_kwargs))
+            self._async_engine = None
+            self.llm = None
+        elif async_only:
             self._async_engine = AsyncLLMEngine.from_engine_args(
                 AsyncEngineArgs(**engine_kwargs)
             )
@@ -248,6 +271,39 @@ class Qwen2VLVLLMModel(BaseModel):
             final_output = output
 
         return final_output.outputs[0].text.strip() if final_output else ""
+
+    # ------------------------------------------------------------------
+    # engine="step" helpers (used by serving's device/llm_loop.py)
+    # ------------------------------------------------------------------
+
+    def prompt_text(self, question: str) -> str:
+        """The chat-templated prompt for one image + question, as preprocess
+        builds it (one <|image_pad|> placeholder, expanded by vLLM)."""
+        messages = [{"role": "user", "content": [
+            {"type": "image"},
+            {"type": "text", "text": question},
+        ]}]
+        return self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True)
+
+    def prompt_token_ids(self, question: str) -> list:
+        """The token ids vLLM would make from this prompt's text: the chat
+        template, then the tokenizer's encode() (what vLLM does to a text
+        prompt). The image placeholder is still one token here; vLLM's
+        multimodal processor expands it when the request is added."""
+        return self.tokenizer.encode(self.prompt_text(question))
+
+    def multi_modal_data(self, image) -> dict:
+        """multi_modal_data for one request: the image as preprocess makes it."""
+        return {'image': self._to_pil(image)}
+
+    def decode_tokens(self, token_ids) -> str:
+        """Generated ids -> text, as async_forward returns it (stripped; no
+        postprocess, which async_forward does not apply either)."""
+        return self.tokenizer.decode(list(token_ids), skip_special_tokens=True).strip()
+
+    def lora_request(self, adapter_name):
+        return self._loras.get(adapter_name) if adapter_name else None
 
     # ------------------------------------------------------------------
     # Postprocess / predict
