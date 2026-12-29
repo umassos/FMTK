@@ -50,4 +50,8 @@ class LinearDecoder(nn.Module, BaseVisionDecoder):
 
     def forward(self, batch_x):
         x=self.preprocess(batch_x)
-        return self.model(x)
+        # PyTorch by default; TensorRT etc. after Pipeline.set_runtime(..., component="decoder")
+        return self.run_core(x)
+
+    def core_module(self):
+        return self.model       # the Linear (or LayerNorm + Linear) head

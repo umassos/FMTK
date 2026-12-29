@@ -16,6 +16,9 @@ class EmbeddingCache:
     def __len__(self):
         return len(self._cache)
 
+    def clear(self):
+        self._cache.clear()
+
     def put(self, idx, value):
         value = value.detach()
         for i in range(len(idx)):

@@ -77,6 +77,33 @@ class Pipeline:
         if hasattr(self.model_instance, 'peft_enable') and self.model_instance.peft_enable:
             self.model_instance.model.disable_adapter_layers()
 
+    def set_runtime(self, runtime, component="backbone"):
+        """Run a component's network on `runtime` (e.g. TensorRTRuntime,
+        TorchCompileRuntime, ONNXRuntime from fmtk.components.runtimes) instead of
+        PyTorch. runtime=None goes back to PyTorch.
+
+        component: "backbone", or "decoder" (the active decoder). Give each
+        component its own runtime object.
+
+        Runtimes are inference-only: call this after training and after loading
+        weights. The network is compiled on the first batch, from the weights the
+        component has at that moment. The runtime belongs to the component
+        object, so other Pipelines sharing it share the runtime too.
+        """
+        targets = {"backbone": self.model_instance, "decoder": self.active_decoder}
+        if component not in targets:
+            raise ValueError(f"component must be one of {list(targets)}, got {component!r}")
+        target = targets[component]
+        if target is None:
+            raise ValueError(f"No active {component} to set a runtime on")
+        if not hasattr(target, "use_runtime"):
+            raise NotImplementedError(f"{type(target).__name__} does not support runtimes")
+        if runtime is not None and getattr(runtime, "logger", "absent") is None:
+            runtime.logger = self.logger        # record the build in this Pipeline's log
+        target.use_runtime(runtime)
+        # Embeddings cached before this point came from the previous runtime.
+        self.embedding_cache.clear()
+
 
 
     def add_encoder(self,encoder_obj,load=True,train=True,path=None):
@@ -197,6 +224,17 @@ class Pipeline:
 
         if resume_from is not None and trains_adapter:
             raise ValueError("resume_from is not supported when 'adapter' is in parts_to_train.")
+
+        # Runtimes are inference-only. Training the adapter or the encoder needs
+        # gradients through the backbone; training the decoder, through the decoder.
+        encoder_backprops = (trains_encoder and self.active_encoder is not None
+                             and not hasattr(self.active_encoder, 'fit'))
+        needs_grad = {"backbone": trains_adapter or encoder_backprops, "decoder": trains_decoder}
+        for component, obj in (("backbone", self.model_instance), ("decoder", self.active_decoder)):
+            if needs_grad[component] and getattr(obj, "runtime", None) is not None:
+                raise RuntimeError(f"The {component} has a runtime attached, and runtimes are inference-only. "
+                                   f"Call set_runtime(None, component='{component}') before training, "
+                                   f"and set it again afterwards.")
 
         param_groups = []
         if self.active_encoder is not None:

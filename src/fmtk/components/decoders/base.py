@@ -1,8 +1,10 @@
 import torch
 from abc import ABC, abstractmethod
 
+from fmtk.components.base import RuntimeSupport
 
-class BaseVisionDecoder(ABC):
+
+class BaseVisionDecoder(RuntimeSupport, ABC):
     def __init__(self):
         pass
 

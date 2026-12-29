@@ -20,3 +20,7 @@ memory/
 project-2.zip
 models/llm/pretrained
 models/tsfm/pretrained
+
+# run_all_runtime: built engines, ONNX exports, TRT-LLM timing cache
+experiments/run_all_runtime/cache/
+experiments/run_all_runtime/model.cache

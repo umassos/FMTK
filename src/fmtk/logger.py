@@ -23,6 +23,29 @@ try:
 except Exception:
     HAS_NVML = False
 
+class DeviceMemory:
+    """GPU memory in use, in MB, whoever allocated it (PyTorch, TensorRT, ONNX Runtime, ...).
+    Discrete GPU: NVML, for the whole device. Jetson (CPU and GPU share memory, NVML has no
+    memory query): this process's GPU allocations, i.e. its anonymous resident memory minus
+    the anonymous pages mapped into its CPU address space."""
+
+    def __init__(self, device):
+        idx = torch.device(device).index or 0
+        self.integrated = torch.cuda.get_device_properties(idx).is_integrated
+        if not self.integrated:
+            uuid = str(torch.cuda.get_device_properties(idx).uuid)
+            self.handle = nvml.nvmlDeviceGetHandleByUUID(f"GPU-{uuid}")
+
+    def used_mb(self):
+        if not self.integrated:
+            return nvml.nvmlDeviceGetMemoryInfo(self.handle).used / 2**20
+        with open("/proc/self/status") as f:
+            rss_anon = next(int(l.split()[1]) for l in f if l.startswith("RssAnon:"))
+        with open("/proc/self/smaps_rollup") as f:
+            cpu_anon = next(int(l.split()[1]) for l in f if l.startswith("Anonymous:"))
+        return (rss_anon - cpu_anon) / 1024
+
+
 class MLLogger(ABC):
     """Common interface for experiment trackers (MLflow, W&B, ...)."""
 
@@ -95,6 +118,18 @@ class Logger:
             except Exception:
                 self._nvml_handle = None
 
+        # Device-level GPU memory, measured from here: create the Logger before the model.
+        # gpu_alloc_peak only sees PyTorch's allocator, which misses TensorRT / ONNX Runtime.
+        self._device_memory, self._device_memory_base = None, None
+        if HAS_TORCH and torch.cuda.is_available() and "cuda" in str(device):
+            try:
+                torch.zeros(1, device=device)          # CUDA context first, so it is in the baseline
+                torch.cuda.synchronize(device)
+                self._device_memory = DeviceMemory(device)
+                self._device_memory_base = self._device_memory.used_mb()
+            except Exception:
+                self._device_memory = None
+
     def log_scalar(self, key, value, step=None, section=None):
         self.scalars[key].append({"step": step, "value": float(value), "section": section})
 
@@ -158,6 +193,14 @@ class Logger:
                 rec["gpu_alloc_peak"] = torch.cuda.max_memory_allocated(device)
                 rec["gpu_reserved_before"] = reserv_before
                 rec["gpu_reserved_peak"] = torch.cuda.max_memory_reserved(device)
+                if self._device_memory is not None:
+                    # GPU memory this run uses since the Logger was created: the device reading,
+                    # minus memory PyTorch keeps cached beyond this section's peak (left over
+                    # from earlier, e.g. weights a runtime replaced). Read after the clock stopped.
+                    unused_cache_mb = (torch.cuda.memory_reserved(device)
+                                       - torch.cuda.max_memory_allocated(device)) / 2**20
+                    rec["gpu_mem_used_mb"] = (self._device_memory.used_mb()
+                                              - self._device_memory_base - unused_cache_mb)
 
             if self._nvml_handle is not None:
                 try:
@@ -237,6 +280,10 @@ class Logger:
                 gpu_peak = sum(r.get("gpu_alloc_peak", 0)-r.get("gpu_alloc_before", 0) for r in records) / n
                 line += f", gpu_peak={gpu_peak/1e6:.1f}MB"
                 s[section].update({"gpu peak":gpu_peak/1e6})
+
+            if any("gpu_mem_used_mb" in r for r in records):
+                used = [r["gpu_mem_used_mb"] for r in records if "gpu_mem_used_mb" in r]
+                s[section].update({"gpu memory": sum(used) / len(used)})
 
             if any("gpu_energy_mJ" in r and r["gpu_energy_mJ"] is not None for r in records):
                 gpu_energy = sum((r.get("gpu_energy_mJ") or 0) for r in records) / n

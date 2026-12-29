@@ -1,5 +1,6 @@
 from fmtk.components.base import BaseModel
 import torch
+import torch.nn as nn
 import numpy as np
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -26,6 +27,31 @@ def get_dinov2_embed_dim(model_id):
         return 1024
     elif model_id in ['giant', 'dinov2-giant', 'facebook/dinov2-giant']:
         return 1536
+
+def select_hidden_states(outputs, layers, norm=None):
+    hs = [outputs.hidden_states[i] for i in layers]
+    if norm is not None:
+        hs = [norm(h) for h in hs]
+    return torch.stack(hs, dim=1)  # [B, len(layers), T, D]
+
+class _DinoCore(nn.Module):
+    """The DINOv2 network as DinoV2Model.forward runs it: pixels in, tokens out.
+    This is the part a runtime (e.g. TensorRT) compiles."""
+
+    def __init__(self, model, layers):
+        super().__init__()
+        self.model = model      # the backbone's own model, not a copy
+        self.layers = layers
+
+    def forward(self, x):
+        if self.layers is None:
+            outputs = self.model(x)
+            return outputs.last_hidden_state
+        outputs = self.model(x, output_hidden_states=True)
+        return select_hidden_states(outputs, self.layers, norm=self.model.layernorm)
+
+    def extra_repr(self):
+        return f"layers={self.layers}"   # part of the TensorRT engine cache key
 
 class DinoV2Model(BaseModel):
     """
@@ -81,19 +107,11 @@ class DinoV2Model(BaseModel):
         #         last_hidden_state = outputs.last_hidden_state
         #         embeddings = last_hidden_state[:, 0, :]  # [batch_size, hidden_size]
 
-        if self.layers is None:
-            outputs = self.model(x)
-            embeddings = outputs.last_hidden_state
-        else:
-            outputs = self.model(x, output_hidden_states=True)
-            embeddings = self.select_hidden_states(outputs, self.layers, norm=self.model.layernorm)
-        return embeddings
+        # PyTorch by default; TensorRT etc. after use_runtime()
+        return self.run_core(x)
 
-    def select_hidden_states(self, outputs, layers, norm=None):
-        hs = [outputs.hidden_states[i] for i in layers]
-        if norm is not None:
-            hs = [norm(h) for h in hs]
-        return torch.stack(hs, dim=1)  # [B, len(layers), T, D]
+    def core_module(self):
+        return _DinoCore(self.model, self.layers)
 
     @singledispatchmethod
     @torch.no_grad()

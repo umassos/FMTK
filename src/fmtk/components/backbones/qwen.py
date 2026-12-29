@@ -115,9 +115,11 @@ QWEN_TEXT_MODELS = {
     'qwen2.5-7b':   'Qwen/Qwen2.5-7B-Instruct',
     'qwen2.5-14b':  'Qwen/Qwen2.5-14B-Instruct',
 }
+import gc
 from tqdm import tqdm
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoTokenizer
 import numpy as np
+from fmtk.components.runtimes.generation import HFGenerateRuntime
 class QwenTextModel(BaseModel):
     def __init__(self, device, model_name='qwen2.5-7b', model_config=None):
         super().__init__()
@@ -127,54 +129,82 @@ class QwenTextModel(BaseModel):
         base_dir = os.path.dirname(__file__)
         models_directory = os.path.abspath(os.path.join(base_dir, '../../../../models/llm/pretrained'))
 
-        model_id = QWEN_TEXT_MODELS.get(model_name, model_name)
-        print(f"[Qwen] Loading {model_id} on device {device}")
+        self.model_id = QWEN_TEXT_MODELS.get(model_name, model_name)
+        self.models_directory = models_directory
+        print(f"[Qwen] {self.model_id} on device {device}")
 
         self.tokenizer = AutoTokenizer.from_pretrained(
-            model_id, cache_dir=models_directory
+            self.model_id, cache_dir=models_directory
         )
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_id,
-            cache_dir=models_directory,
-            torch_dtype=torch.bfloat16,
-            # attn_implementation="flash_attention_2",
-            device_map={"": device},
-        )
-        self.model.eval()
-
         self.max_new_tokens = model_config.get('max_new_tokens', 64)
+        # Generation runs on a runtime (fmtk.components.runtimes.generation):
+        # HF generate() unless Pipeline.set_runtime(...) attaches another. The
+        # weights load on first use, by whichever runtime is attached, so
+        # attaching vLLM never loads the model twice.
+        self._hf_default = None
+        # Totals over every forward(), for tokens/s: prompt and generated tokens
+        # (the generated count leaves out the final end-of-sequence token).
+        self.prompt_tokens = 0
+        self.generated_tokens = 0
+
+    def _generator(self):
+        """The attached runtime, or the default HF one; loads its weights on first use."""
+        rt = self._runtime
+        if rt is None:
+            if self._hf_default is None:
+                self._hf_default = HFGenerateRuntime()
+            rt = self._hf_default
+        if not getattr(rt, "_loaded", False):
+            rt.load(self.model_id, self.device, cache_dir=self.models_directory)
+            rt._loaded = True
+        return rt
+
+    @property
+    def model(self):
+        """The HF model when generation runs in HF (loaded on first use), else None."""
+        if self._runtime is not None and not isinstance(self._runtime, HFGenerateRuntime):
+            return None
+        return self._generator().model
+
+    def use_runtime(self, runtime):
+        """Generate with `runtime` (HFGenerateRuntime or VLLMRuntime); None goes back
+        to HF. Called by Pipeline.set_runtime. Frees the previous runtime's weights."""
+        previous = self._runtime if self._runtime is not None else self._hf_default
+        if previous is not None and previous is not runtime and getattr(previous, "_loaded", False):
+            previous.unload()
+            previous._loaded = False
+            gc.collect()
+            torch.cuda.empty_cache()
+        self._runtime = runtime
+        return self
 
     def preprocess(self, batch_x, mask=None):
         return batch_x, mask
 
+    def prompt_ids(self, prompt):
+        """Chat template, then tokenize: the token ids every runtime is given."""
+        messages = [{"role": "user", "content": prompt}]
+        text = self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        return self.tokenizer(text)["input_ids"]
+
     def forward(self, batch_x, mask=None):
         """
-        batch_x: list of prompt strings.
+        batch_x: (unused, list of prompt strings).
         Returns list of raw generated strings.
         """
         (_,batch_x_prompt)=batch_x
-        responses = []
-        for prompt in batch_x_prompt:
-            messages = [{"role": "user", "content": prompt}]
-            text = self.tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
-            )
-            inputs = self.tokenizer(text, return_tensors="pt").to(self.device)
-            input_len = inputs["input_ids"].shape[1]
-            with torch.no_grad():
-                outputs = self.model.generate(
-                    **inputs,
-                    max_new_tokens=self.max_new_tokens,
-                    do_sample=False,
-                    pad_token_id=self.tokenizer.pad_token_id,
-                )
-            generated = outputs[0][input_len:]
-            response = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
-            responses.append(response)
-        return responses
+        ids = [self.prompt_ids(p) for p in batch_x_prompt]
+        generated = self._generator().generate(ids, self.max_new_tokens,
+                                               pad_token_id=self.tokenizer.pad_token_id)
+        special = set(self.tokenizer.all_special_ids)
+        self.prompt_tokens += sum(len(i) for i in ids)
+        self.generated_tokens += sum(len(g) - (1 if g and g[-1] in special else 0) for g in generated)
+        return [self.tokenizer.decode(g, skip_special_tokens=True).strip() for g in generated]
 
     def postprocess(self, responses):
         return responses
